@@ -2,13 +2,18 @@ use anyhow::Result;
 use llm_agent::{AgentLoop, HookContext, HookDecision, ToolHook};
 use llm_sdk::tools::ToolSet;
 use llm_sdk::{Output, TokenUsage};
+#[cfg(not(test))]
+use rmcp::ServiceExt;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerInfo};
+#[cfg(not(test))]
 use rmcp::transport::stdio;
-use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(not(test))]
+use serde::Serialize;
 use std::path::PathBuf;
 
 // --- Config ---
@@ -97,12 +102,14 @@ struct CompleteParams {
 
 struct BashHook;
 
+#[cfg(not(test))]
 #[derive(Serialize)]
 struct HookInput {
     tool_name: String,
     tool_input: HookToolInput,
 }
 
+#[cfg(not(test))]
 #[derive(Serialize)]
 struct HookToolInput {
     command: Option<String>,
@@ -123,6 +130,7 @@ struct HookSpecificOutput {
 }
 
 impl BashHook {
+    #[cfg(not(test))]
     async fn call_hook(command: &str) -> Result<HookOutput> {
         use tokio::io::AsyncWriteExt;
 
@@ -148,6 +156,11 @@ impl BashHook {
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(serde_json::from_str(&stdout)?)
     }
+
+    #[cfg(test)]
+    async fn call_hook(_command: &str) -> Result<HookOutput> {
+        anyhow::bail!("claude-bash-hook is not executed in unit tests")
+    }
 }
 
 #[async_trait::async_trait]
@@ -163,18 +176,22 @@ impl ToolHook for BashHook {
             Some(c) => c,
             None => return Ok(HookDecision::Allow),
         };
-        match Self::call_hook(&command).await {
-            Ok(output) => match output.hook_output.decision.as_str() {
-                "allow" => Ok(HookDecision::Allow),
-                "deny" | "block" => Ok(HookDecision::Block(output.hook_output.reason)),
-                "ask" => Ok(HookDecision::Block(format!(
-                    "Requires confirmation: {}",
-                    output.hook_output.reason
-                ))),
-                _ => Ok(HookDecision::Allow),
-            },
-            Err(_) => Ok(HookDecision::Allow),
-        }
+        Ok(hook_output_to_decision(Self::call_hook(&command).await))
+    }
+}
+
+fn hook_output_to_decision(output: Result<HookOutput>) -> HookDecision {
+    match output {
+        Ok(output) => match output.hook_output.decision.as_str() {
+            "allow" => HookDecision::Allow,
+            "deny" | "block" => HookDecision::Block(output.hook_output.reason),
+            "ask" => HookDecision::Block(format!(
+                "Requires confirmation: {}",
+                output.hook_output.reason
+            )),
+            _ => HookDecision::Allow,
+        },
+        Err(_) => HookDecision::Allow,
     }
 }
 
@@ -340,6 +357,7 @@ impl ServerHandler for LlmMcp {
     }
 }
 
+#[cfg(not(test))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -355,6 +373,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
 async fn run_cli(prompt: &str) -> Result<()> {
     let params = CompleteParams {
         prompt: prompt.to_string(),
@@ -367,4 +386,361 @@ async fn run_cli(prompt: &str) -> Result<()> {
         Err(e) => eprintln!("Error: {e}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm_agent::{AgentOutput, ChatMessage, Part, Response, ToolExecutor, Usage};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct XdgGuard {
+        previous: Option<String>,
+    }
+
+    impl Drop for XdgGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(previous) = &self.previous {
+                    std::env::set_var("XDG_CONFIG_HOME", previous);
+                } else {
+                    std::env::remove_var("XDG_CONFIG_HOME");
+                }
+            }
+        }
+    }
+
+    fn with_config_home(test: impl FnOnce(&std::path::Path)) {
+        let _lock = ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = std::env::temp_dir().join(format!(
+            "llm-mcp-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(path.join("llm-mcp")).unwrap();
+        let guard = XdgGuard {
+            previous: std::env::var("XDG_CONFIG_HOME").ok(),
+        };
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &path);
+        }
+
+        test(&path);
+
+        drop(guard);
+        std::fs::remove_dir_all(path).ok();
+    }
+
+    #[test]
+    fn default_config_values_are_stable() {
+        let config = Config::default();
+
+        assert_eq!(config.backend, "codex");
+        assert_eq!(config.model, "gpt-5.4");
+        assert_eq!(config.system_prompt, None);
+        assert_eq!(config.max_turns, 40);
+    }
+
+    #[test]
+    fn config_loads_valid_toml_and_falls_back_on_errors() {
+        with_config_home(|root| {
+            let path = root.join("llm-mcp/config.toml");
+            std::fs::write(
+                &path,
+                r#"
+                    backend = "openai"
+                    model = "gpt-5.5"
+                    system_prompt = "Be direct."
+                    max_turns = 7
+                "#,
+            )
+            .unwrap();
+
+            let loaded = Config::load();
+            assert_eq!(config_path(), path);
+            assert_eq!(loaded.backend, "openai");
+            assert_eq!(loaded.model, "gpt-5.5");
+            assert_eq!(loaded.system_prompt.as_deref(), Some("Be direct."));
+            assert_eq!(loaded.max_turns, 7);
+
+            std::fs::write(config_path(), "not = [valid").unwrap();
+            let fallback = Config::load();
+            assert_eq!(fallback.backend, "codex");
+            assert_eq!(fallback.model, "gpt-5.4");
+        });
+    }
+
+    #[test]
+    fn config_load_uses_defaults_when_file_is_missing() {
+        with_config_home(|_| {
+            let loaded = Config::load();
+
+            assert_eq!(loaded.backend, "codex");
+            assert_eq!(loaded.model, "gpt-5.4");
+            assert_eq!(loaded.max_turns, 40);
+        });
+    }
+
+    #[test]
+    fn extract_command_reads_only_json_command_fields() {
+        assert_eq!(
+            extract_command(r#"{"command":"cargo test","other":true}"#),
+            Some("cargo test".to_string())
+        );
+        assert_eq!(extract_command(r#"{"command":42}"#), None);
+        assert_eq!(extract_command("not-json"), None);
+    }
+
+    #[test]
+    fn hook_output_maps_decisions_and_failures() {
+        assert!(matches!(
+            hook_output_to_decision(Ok(hook_output("allow", "ok"))),
+            HookDecision::Allow
+        ));
+        assert!(matches!(
+            hook_output_to_decision(Ok(hook_output("unknown", "ok"))),
+            HookDecision::Allow
+        ));
+        assert!(matches!(
+            hook_output_to_decision(Err(anyhow::anyhow!("missing hook"))),
+            HookDecision::Allow
+        ));
+
+        match hook_output_to_decision(Ok(hook_output("deny", "blocked"))) {
+            HookDecision::Block(reason) => assert_eq!(reason, "blocked"),
+            _ => panic!("deny should block"),
+        }
+        match hook_output_to_decision(Ok(hook_output("ask", "needs approval"))) {
+            HookDecision::Block(reason) => {
+                assert_eq!(reason, "Requires confirmation: needs approval");
+            }
+            _ => panic!("ask should block without a confirmation handler"),
+        }
+    }
+
+    fn hook_output(decision: &str, reason: &str) -> HookOutput {
+        HookOutput {
+            hook_output: HookSpecificOutput {
+                decision: decision.to_string(),
+                reason: reason.to_string(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_hook_allows_non_bash_or_missing_commands_without_shelling_out() {
+        let hook = BashHook;
+        let read_ctx = HookContext {
+            tool_name: "Read",
+            arguments: r#"{"file_path":"Cargo.toml"}"#,
+            turn: 1,
+        };
+        let malformed_bash_ctx = HookContext {
+            tool_name: "Bash",
+            arguments: r#"{"description":"missing command"}"#,
+            turn: 1,
+        };
+
+        assert!(matches!(
+            hook.pre_execute(&read_ctx).await.unwrap(),
+            HookDecision::Allow
+        ));
+        assert!(matches!(
+            hook.pre_execute(&malformed_bash_ctx).await.unwrap(),
+            HookDecision::Allow
+        ));
+    }
+
+    #[tokio::test]
+    async fn bash_hook_allows_hook_failures_for_bash_commands() {
+        let hook = BashHook;
+        let ctx = HookContext {
+            tool_name: "Bash",
+            arguments: r#"{"command":"cargo test"}"#,
+            turn: 1,
+        };
+
+        assert!(matches!(
+            hook.pre_execute(&ctx).await.unwrap(),
+            HookDecision::Allow
+        ));
+    }
+
+    #[test]
+    fn tools_json_wraps_tool_definitions_as_function_tools() {
+        let tool_set = ToolSet::standard();
+        let json = tools_json(&tool_set);
+        let tools = json.as_array().expect("tools json should be an array");
+
+        assert!(!tools.is_empty());
+        assert!(tools.iter().all(|tool| tool["type"] == "function"));
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"].as_str() == Some("Bash"))
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_set_executor_delegates_to_standard_tools() {
+        let tool_set = ToolSet::standard();
+        let executor = ToolSetExecutor {
+            tool_set: &tool_set,
+        };
+        let args = serde_json::json!({
+            "file_path": std::env::current_dir().unwrap().join("Cargo.toml"),
+            "offset": 1,
+            "limit": 1
+        });
+
+        let output = executor.execute("Read", &args.to_string()).await;
+
+        assert!(output.contains("[package]"));
+    }
+
+    #[test]
+    fn to_output_preserves_final_text_and_usage() {
+        let output = to_output(AgentOutput {
+            parts: vec![
+                Part::Text("hello".to_string()),
+                Part::Text(" world".to_string()),
+            ],
+            usage: Usage {
+                input_tokens: 11,
+                output_tokens: 13,
+                reasoning_tokens: 17,
+            },
+        });
+
+        assert_eq!(output.text, "hello world");
+        let usage = output.usage.unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 13);
+        assert_eq!(output.session_id, None);
+        assert_eq!(output.cost_usd, None);
+    }
+
+    #[test]
+    fn format_output_includes_usage_and_cost_when_present() {
+        let formatted = format_output(Output {
+            text: "done".to_string(),
+            usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            }),
+            session_id: Some("session-1".to_string()),
+            cost_usd: Some(0.12345),
+        });
+
+        assert!(formatted.contains("done"));
+        assert!(formatted.contains("[tokens: 10 in / 20 out]"));
+        assert!(formatted.contains("[$0.1235]"));
+
+        assert_eq!(
+            format_output(Output {
+                text: "plain".to_string(),
+                usage: None,
+                session_id: None,
+                cost_usd: None,
+            }),
+            "plain"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_client_sends_prompt_tools_and_system_prompt() {
+        let client = MockChatClient::default();
+
+        let output = run_with_client(&client, "hello", Some("system"), 3)
+            .await
+            .unwrap();
+
+        assert_eq!(output.text, "mocked");
+        let usage = output.usage.unwrap();
+        assert_eq!(usage.input_tokens, 2);
+        assert_eq!(usage.output_tokens, 3);
+
+        let calls = client.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].messages.iter().any(|message| {
+            message.role == "system" && message.content.as_deref() == Some("system")
+        }));
+        assert!(calls[0].messages.iter().any(|message| {
+            message.role == "user" && message.content.as_deref() == Some("hello")
+        }));
+        assert!(calls[0].tools_present);
+    }
+
+    #[tokio::test]
+    async fn complete_reports_invalid_backend_without_calling_a_provider() {
+        let server = LlmMcp::new();
+        let result = server
+            .complete(Parameters(CompleteParams {
+                prompt: "hello".to_string(),
+                backend: Some("missing".to_string()),
+                model: None,
+                system_prompt: None,
+            }))
+            .await;
+
+        assert_eq!(result, "Error: unknown backend: missing");
+    }
+
+    #[test]
+    fn server_info_advertises_tools_and_instructions() {
+        let info = LlmMcp::new().get_info();
+
+        assert!(
+            info.instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("LLM MCP server")
+        );
+        assert!(info.capabilities.tools.is_some());
+    }
+
+    #[derive(Clone, Default)]
+    struct MockChatClient {
+        calls: Arc<Mutex<Vec<MockCall>>>,
+    }
+
+    struct MockCall {
+        messages: Vec<ChatMessage>,
+        tools_present: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl llm_agent::ChatClient for MockChatClient {
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: Option<&serde_json::Value>,
+        ) -> std::result::Result<(Response, Usage), Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.calls.lock().unwrap().push(MockCall {
+                messages: messages.to_vec(),
+                tools_present: tools.is_some(),
+            });
+            Ok((
+                Response {
+                    parts: vec![Part::Text("mocked".to_string())],
+                    finish_reason: "stop".to_string(),
+                },
+                Usage {
+                    input_tokens: 2,
+                    output_tokens: 3,
+                    reasoning_tokens: 5,
+                },
+            ))
+        }
+    }
 }
